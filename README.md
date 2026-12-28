@@ -1,148 +1,167 @@
-# Pinterest Deal Finder
+# shop-pin!
 
-Paste a Pinterest board URL (or upload images), and the app identifies every
-product-like pin with Gemini vision, searches multiple retailers in parallel,
-and shows the top 5 cheapest verified matches per item — with price, retailer,
-link, and a match-confidence badge.
+shop-pin! turns the pins on an existing Pinterest board into shopping
+decisions and good deals. Paste a public board link: every pin is read, each
+purchasable piece in it is spotted, and one click searches for that exact
+piece, showing the original at any price and cheaper look-alikes next to it.
+
+No Pinterest account, no cropping screenshots by hand, no searching piece by
+piece.
+
+## What it does
+
+1. **Reads the board.** Public boards (and `pin.it` short links), up to the
+   50 most recent pins, with no Pinterest sign-in.
+2. **Spots the pieces.** Gemini looks at each pin and lists every purchasable
+   piece separately (an outfit becomes jacket, top, jeans, shoes, bag…), with
+   a box around each one. Pins appear in a Pinterest-style collage one by one
+   as they're read.
+3. **Finds the piece.** Clicking a pin opens its pieces. **Search** crops that
+   piece out of the photo and looks it up with Google Lens (plus eBay, when
+   configured). Results arrive in two steps:
+   - **First matches** in about 3 seconds, straight from Lens.
+   - **Checked matches** a few seconds later: Gemini compares each result's
+     photo with the pin and splits them into **The original** (judged to be
+     the exact piece, shown at any price, even when the page lists no price)
+     and **Cheaper look-alikes** (similar, may not be the exact piece,
+     cheapest first, top 5).
+   - Listings from resale sites (Poshmark, Depop, Mercari, Vinted, ThredUp,
+     The RealReal, Grailed, …) are tagged **secondhand**; used eBay items show
+     their condition.
+4. **Opens anything in Google Lens.** Every pin, and every searched piece, has
+   a free "Open in Google Lens" link for digging further.
+
+Searching a piece uses one search from a free monthly SerpApi allowance that
+every visitor shares, so the page always shows how many are left. Reading
+boards and spotting pieces keep working when that allowance runs out.
+
+## Tech spec
+
+| Layer | What we use |
+|---|---|
+| App | Next.js 16 (App Router, Turbopack) · React 19 · TypeScript (strict) |
+| Styling | Tailwind CSS 4; design tokens in `app/globals.css` |
+| Fonts | Self-hosted `.woff2` via `next/font/local` (Gloock, Lato, Literata, DM Mono; all SIL OFL), see `app/fonts/README.md` |
+| Board reading | Pinterest's logged-out web JSON endpoints, RSS fallback (`lib/pinterest/scrapeBoard.ts`) |
+| Piece detection | Gemini `gemini-3.5-flash-lite` via `@google/genai`, structured JSON output, one call per pin, returns a bounding box per piece (`lib/vision/detectItems.ts`) |
+| Photo comparison | Gemini again: the pin, a close-up crop of the piece, and up to 10 candidate thumbnails in one call; scores type, color, pattern, and whether it's the exact product (`lib/vision/verifyMatches.ts`) |
+| Visual search | SerpApi Google Lens (`engine=google_lens`), sent a crop of the piece served from `/api/crop` (`lib/retailers/googleLens.ts`) |
+| Marketplace search | eBay Browse API: search by image (base64 crop) with a text-search top-up, Buy It Now only; OAuth client credentials (`lib/retailers/ebay.ts`, `lib/retailers/ebayAuth.ts`) |
+| Image processing | `sharp` (crops and resizes, `lib/crop.ts`) |
+| Bot check | Cloudflare Turnstile, verified server-side with action and hostname checks (`lib/turnstile.ts`) |
+| Jobs and queues | In-memory job store and TTL caches (`lib/pipeline/`), `p-queue` pacing for Gemini and searches |
+| Streaming | Item searches stream NDJSON: one line for first matches, one for the final result |
+| Validation | `zod` for Gemini responses |
+| Tests | Vitest (`tests/`) |
+| Hosting | Render free web service (`render.yaml`), health check `/api/health` |
+
+## How it works
+
+```
+Board link
+   │  POST /api/board  (Turnstile-checked) → jobId
+   ▼
+Read board            lib/pinterest/scrapeBoard.ts — ≤50 public pins
+   ▼
+Spot pieces           lib/vision/detectItems.ts — 1 Gemini call per pin, paced to
+   │                  GEMINI_RPM (default 15/min, the free tier). Each piece gets
+   │                  a type, colors, pattern, search text and a bounding box.
+   │                  The page polls GET /api/board/[jobId]/status every 1.5 s.
+   ▼
+Search a piece        POST /api/board/[jobId]/search {pinId, itemId}  (on click)
+   │  Google Lens ← public URL of the piece's crop (GET /api/crop?src&box)
+   │  eBay        ← the crop as base64 (when keys are set)
+   │  → streams first matches
+   ▼
+Compare photos        lib/vision/verifyMatches.ts — 1 Gemini call; this request
+   │                  jumps ahead of pin reading in the Gemini queue
+   ▼
+Split and rank        lib/pipeline/rank.ts — the original (any price) + cheaper
+                      look-alikes, cheapest first, top 5 → streams final result
+```
+
+Details worth knowing:
+
+- **Crops need a public address.** SerpApi fetches the crop from this
+  server, so the per-piece crop only works when the app is reachable on the
+  internet (on Render it uses `RENDER_EXTERNAL_URL`; elsewhere set
+  `PUBLIC_BASE_URL`). Locally, Lens searches the whole pin photo with the
+  piece's description as a text hint, which is less precise. `/api/crop`
+  only crops Pinterest images (`i.pinimg.com`).
+- **Cost per board:** 1 Gemini call per pin, automatically. Per piece you
+  search: 1 SerpApi search, 1 Gemini call, and eBay calls (free) when
+  configured. Repeat searches are cached for about an hour and cost nothing.
+- **Limits:** at most `MAX_SEARCHES_PER_BOARD` (default 30) paid searches per
+  board. Remaining SerpApi searches come from SerpApi's free account endpoint
+  (`GET /api/usage`).
+- **Errors say why.** External failures become a `ServiceError`
+  (`lib/errors.ts`) with a kind (`quota`, `rate_limit`, `auth`, `timeout`, …)
+  and a plain-English message. If Gemini's daily quota runs out mid-board,
+  the remaining pins are marked "not read yet" with a retry button.
+- **Not used:** Google Shopping text search (`lib/retailers/serpapi.ts`) and
+  Amazon via Rainforest (`lib/retailers/rainforest.ts`, no free tier) are kept
+  but left out of the adapter list in `lib/retailers/index.ts`. Text search
+  gave off-target results and cost a second paid search.
+- **API-only input:** `POST /api/board` also accepts `{ imageUrls: [...] }`
+  instead of a board link; the site itself doesn't offer this.
 
 ## Quick start
 
 ```bash
 npm install
-cp .env.local.example .env.local   # fill in keys (see table below)
+cp .env.local.example .env.local   # fill in keys (see below)
 npm run dev                        # http://localhost:3000
 ```
 
-## API keys — required vs optional
+## Keys
 
-| Key | Required? | Without it |
+| Key | Needed? | Notes |
 |---|---|---|
-| `GEMINI_API_KEY` (+ optional `GEMINI_MODEL`, `GEMINI_RPM`) | **Required** | No product identification — the pipeline can't run at all. Free tier at [aistudio.google.com](https://aistudio.google.com/apikey) is enough for solo/hobby use. |
-| `SERPAPI_KEY` (Google Lens + Google Shopping) | Strongly recommended | No Google Lens or Google Shopping results, so without eBay keys there are no deal results at all. Free tier: 250 searches/month. |
-| `EBAY_APP_ID` + `EBAY_CERT_ID` (eBay Browse API: the production keyset's App ID / Client ID and Cert ID / Client Secret) | Optional, recommended | No eBay results. Free (eBay's default limit is 5,000 calls/day) and doesn't touch the SerpApi allowance. Searches eBay by a crop of each piece, Buy It Now only, and tops up with a text search; if eBay doesn't allow image search for your developer account, it uses text search alone. Keys: developer.ebay.com → Application Keys → create a Production keyset. |
-| `RAINFOREST_API_KEY` (Amazon) | Optional, **disabled by default** | Amazon-specific results won't appear via this adapter, though Amazon listings often still surface through SerpApi's Google Shopping results. Rainforest has no free tier (from ~$23/month), so `rainforestAdapter` is present in `lib/retailers/rainforest.ts` but intentionally left out of the default adapter registry in `lib/retailers/index.ts` — uncomment it there (and set this key) to re-enable. |
-| `NEXT_PUBLIC_TURNSTILE_SITE_KEY` + `TURNSTILE_SECRET_KEY` (+ recommended `TURNSTILE_HOSTNAMES`) (Cloudflare Turnstile) | **Required for a public deployment** | No bot check: anyone (or any script) can start boards and spend your Gemini and SerpApi allowance. Free at [dash.cloudflare.com](https://dash.cloudflare.com/?to=/:account/turnstile). Leave both unset for local development; the check is then skipped on both client and server. |
-| `MAX_SEARCHES_PER_BOARD` | Optional (default 30) | Caps the paid SerpApi searches one board can spend, so one visitor can't use the whole month's allowance. Repeat searches served from cache don't count. |
-| `PUBLIC_BASE_URL` | Optional (automatic on Render) | The site's public `https://` address. Google Lens is sent a crop of just the piece being searched, served from `/api/crop`, which SerpApi must be able to reach. Render sets `RENDER_EXTERNAL_URL` itself, so this is only needed elsewhere. Without either (e.g. on localhost), Lens searches the whole pin photo with a text hint, which is less precise. |
+| `GEMINI_API_KEY` (+ optional `GEMINI_MODEL`, `GEMINI_RPM`) | **Required** | Piece detection and photo comparison. Free tier at [aistudio.google.com](https://aistudio.google.com/apikey). |
+| `SERPAPI_KEY` | **Required for search** | Google Lens. Free plan: 250 searches a month, shared by all visitors. |
+| `EBAY_APP_ID` + `EBAY_CERT_ID` | Optional | eBay Browse API production keyset (App ID / Client ID and Cert ID / Client Secret) from developer.ebay.com → Application Keys. Free (default 5,000 calls a day). If eBay doesn't allow image search for the account, text search is used. |
+| `NEXT_PUBLIC_TURNSTILE_SITE_KEY` + `TURNSTILE_SECRET_KEY` (+ `TURNSTILE_HOSTNAMES`) | **Required in production** | Cloudflare Turnstile. Leave unset locally; the check is then skipped on both client and server. The site key is read at build time. |
+| `MAX_SEARCHES_PER_BOARD` | Optional (default 30) | Paid searches one board may spend. |
+| `PUBLIC_BASE_URL` | Optional (automatic on Render) | The site's public `https://` address, for Lens crops. |
+| `RAINFOREST_API_KEY` | Optional, off by default | Amazon via Rainforest; also needs uncommenting in `lib/retailers/index.ts`. |
 
-All keys are read from `process.env` only — nothing is hardcoded.
-
-## Public board scraping (no API key)
-
-Pasting a public board link (`pinterest.com/<user>/<board>/`, regional domains
-and `pin.it` short links included) works with no Pinterest credentials.
-`lib/pinterest/scrapeBoard.ts` calls the same unauthenticated JSON endpoints
-pinterest.com's web client uses for logged-out visitors:
-
-1. `BoardResource` → board id, `pin_count`, privacy
-2. `BoardFeedResource` → pins in one request (most recent first), capped at
-   `MAX_PINS` (50). Logged-out bookmark pagination returns empty pages, so the
-   page is sized to `min(MAX_PINS, pin_count)`. Pinterest sometimes returns a
-   short ~25-item page instead, so it retries up to 4× and keeps the fullest.
-3. If those endpoints break, it falls back to the board RSS feed
-   (`/<user>/<board>.rss`, ~25 most recent pins).
-
-Images use the 736px variant. Non-pin feed items (stories, modules) are dropped.
-These endpoints are undocumented and may change. Private boards aren't
-supported: there's no Pinterest sign-in (the official developer API was
-dropped), so only boards visible to logged-out visitors work.
-
-## How it works
-
-```
-Board URL or uploaded images
-        │
-        ▼
-[Board Ingestion]            lib/pinterest/scrapeBoard.ts — no-auth scrape of a
-        │                    public board (capped at 50 pins); or a
-        │                    fallback that normalizes pasted URLs/uploads into
-        │                    the same Pin[]
-        ▼
-[1. Item detection — automatic]   lib/vision/detectItems.ts
-        │   One Gemini call per pin (gemini-3.5-flash-lite; override with
-        │   GEMINI_MODEL) lists EVERY purchasable item separately — for an outfit:
-        │   jacket, top, jeans, shoes, hat… — with type, colors, pattern,
-        │   details, title keywords and a Google Shopping query. Non-product
-        │   images are skipped. No retailer searches happen at this stage.
-        │   Requests are paced to GEMINI_RPM (default 15/min, the free tier).
-        ▼
-[2. Item search — on demand]      POST /api/board/[jobId]/search {pinId,itemId}
-        │   When you click "Find deals" on an item: Google Lens (via SerpApi)
-        │   searches by the pin photo, with the item description as a text
-        │   hint, + eBay in parallel. Only if they return fewer than 3 priced
-        │   listings does Google Shopping text search run as a fallback (a
-        │   2nd SerpApi search). Title pre-filter → up to 10 candidates →
-        ▼
-[3. Visual check]                 lib/vision/verifyMatches.ts
-        │   One Gemini call: pin photo + candidate thumbnails; Gemini scores
-        │   each on item type, color, pattern and silhouette. Only matches
-        │   ≥ 0.6 are kept, cheapest first, top 5. If Gemini is unavailable,
-        │   falls back to title matching and says so.
-        ▼
-[API + collage UI]                POST /api/board (bot-checked) → jobId; GET …/status polled
-                                  every 1.5s; POST …/rerun retries deferred pins
-```
-
-Cost per board: 1 Gemini call per pin automatically; then per item you click,
-1 SerpApi search (Google Lens; 2 if the Google Shopping
-fallback runs) + 1 eBay call + 1 Gemini call. The UI shows a live usage
-panel per board, plus SerpApi's remaining monthly searches (`GET /api/usage`,
-which uses SerpApi's free account endpoint).
-
-Design notes:
-
-- **Errors say why.** Every external failure becomes a `ServiceError`
-  (`lib/errors.ts`) with a kind (`quota`, `rate_limit`, `auth`, `timeout`, …)
-  and a plain-English message. An item with no results says whether retailers
-  had nothing, a quota was used up, or listings existed but failed the visual
-  check.
-- **Quotas.** Gemini per-minute 429s are waited out (using Google's
-  `retryDelay`) and retried. If the *daily* quota runs out mid-board, the
-  remaining pins are marked "deferred" (still shown), with the reset time and
-  a "Retry remaining pins" button.
-- **Caching**: detections by image URL, retailer results by adapter+query, and
-  visual-check results by pin+item (in-memory, ~1h TTL). Repeats cost nothing.
-- **Scaling**: queues are in-process (`p-queue`) and job state is an
-  in-memory `Map`. To run beyond a single server process, swap to
-  BullMQ + Redis.
+Keys are read from `process.env` only. `.env.local` is git-ignored.
 
 ## Deploying (Render, free)
 
-`render.yaml` describes one free Render web service (`npm ci && npm run build`,
-then `npm start`, health check at `/api/health`).
+`render.yaml` describes one free web service: `npm ci && npm run build`, then
+`npm start`, health check `/api/health`, Node 22.
 
-1. Push the repo to GitHub, then in Render choose **New → Blueprint** and pick it.
-2. Fill in the prompted keys (`GEMINI_API_KEY`, `SERPAPI_KEY`, and the two
-   Turnstile keys; add your Render URL as an allowed hostname in Cloudflare's
-   Turnstile settings). eBay keys are optional; leave them blank.
-3. Every push to the default branch redeploys.
+1. In Render, create a web service from this repo (or **New → Blueprint** to
+   use `render.yaml`). A manually created service needs the build/start
+   commands and environment variables entered by hand.
+2. Set `GEMINI_API_KEY`, `SERPAPI_KEY`, the Turnstile keys and
+   `TURNSTILE_HOSTNAMES` (your `*.onrender.com` host; add the same host to the
+   Turnstile widget in Cloudflare). eBay keys are optional.
+3. Every push to `main` redeploys.
 
-Free-plan behavior: the service sleeps after ~15 idle minutes and takes
-roughly 30–60s to wake on the next visit. Boards in progress live in memory,
-so a sleep or redeploy drops them (visitors just run the board again).
+Free-plan behavior: the service sleeps after about 15 idle minutes and takes
+roughly 30–60 s to wake. Boards in progress live in memory, so a sleep,
+redeploy, or page refresh drops them (run the board again).
 
 ## Scripts
 
 ```bash
 npm run dev     # dev server
 npm run build   # production build
-npm test        # vitest suite (scraping, adapters + error classification,
-                # Gemini quota handling, detection/search/rerun orchestration)
-npm run smoke   # live smoke test over 3 sample images: detects items and
-                # searches the first item of each (uses ~3 SerpApi searches).
-                # Needs GEMINI_API_KEY (and SERPAPI_KEY for deal results).
+npm start       # serve the production build
+npm test        # Vitest suite
+npm run lint    # ESLint
+npm run smoke   # live check over 3 sample images: detects pieces and searches
+                # the first piece of each (uses ~3 SerpApi searches)
 ```
 
-## Covered edge cases (tested)
+## Known limits
 
-- Board with zero pins.
-- Non-product pins (text graphics, memes, abstract art) → skipped with a reason.
-- Every retailer failing for an item → the item says why (quota used up, bad
-  key, timeout); other items and pins unaffected.
-- Gemini daily quota exhausted mid-board → remaining pins deferred with reset
-  time and a retry button; per-minute limits are waited out automatically.
-- Visual check unavailable → title-matched fallback, labeled as such.
-- Pinterest app not configured, or visitor not connected → public boards are scraped; upload/URL fallback still available.
-- Private / missing board → clear 404 error ("only public boards can be scraped").
-- 429 from a retailer → retried once with backoff, then reported as rate-limited.
-- Duplicate/near-duplicate listings from the same retailer → deduped before ranking.
+- Public boards only, 50 most recent pins.
+- Pinterest's logged-out endpoints are undocumented and may change.
+- One server process: job state and caches are in memory. Running more than
+  one instance would need a shared store (for example Redis).
+- Refreshing the page loses the board in progress.
+
+Not affiliated with Pinterest, Google, or eBay.
